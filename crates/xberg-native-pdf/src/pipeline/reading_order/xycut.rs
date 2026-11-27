@@ -292,6 +292,17 @@ const MIN_LABEL_VALUE_ROWS: usize = 3;
 // cut is prose running across the gutter, not column content. Matches the minimum column
 // width a cut must leave on each side. ~keep
 const MIN_STRADDLING_INK_PTS: f32 = 60.0;
+// knowdb patch: a non-crossing line with less ink than this (a lone dagger or footnote mark
+// raised off its header line) does not bound the column content.
+const MIN_COLUMN_LINE_INK_PTS: f32 = 20.0;
+
+/// knowdb patch: the straddling lines of a candidate column cut, by where they sit.
+#[derive(Default)]
+struct StraddleBands {
+    top: Vec<usize>,
+    bottom: Vec<usize>,
+    sandwiched: usize,
+}
 
 /// Group `indices` into visual lines: anchored (not chained) on `y`, top to bottom, and
 /// further split on `x` wherever consecutive items are more than `MAX_INTRA_LINE_GAP_EM`
@@ -1870,6 +1881,7 @@ impl XYCutStrategy {
             .partition(|i| !goes_right.get(i).copied().unwrap_or(false))
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // knowdb patch: the guard uses straddling_edge_bands
     fn straddling_line_count(&self, all_spans: &[TextSpan], indices: &[usize], split_x: f32) -> usize {
         group_lines(all_spans, indices, true)
             .iter()
@@ -1884,6 +1896,80 @@ impl XYCutStrategy {
                 left_ink >= MIN_STRADDLING_INK_PTS && right_ink >= MIN_STRADDLING_INK_PTS
             })
             .count()
+    }
+
+    /// knowdb patch: sort a candidate cut's lines into COLUMN lines (no span covers
+    /// `split_x`) and HEADER lines (some span covers it). The column content starts where
+    /// BOTH sides have a column line (the lower of the two sides' top lines), so a
+    /// one-sided author line inside a title block does not start the columns, and ends at
+    /// the lowest column line on EITHER side, so a one-sided heading under prose that runs
+    /// across a table's gutter keeps that prose inside (GH#2110). Header lines above that
+    /// span form the `top` band, those below it the `bottom` band; straddling header lines
+    /// (enough ink on both sides) inside it are counted as `sandwiched`. Without column
+    /// lines on both sides every straddler counts as sandwiched.
+    fn straddling_edge_bands(&self, all_spans: &[TextSpan], indices: &[usize], split_x: f32) -> StraddleBands {
+        let lines = group_lines(all_spans, indices, true);
+        let line_y = |line: &[usize]| line.iter().map(|&i| all_spans[i].bbox.y).fold(f32::MIN, f32::max);
+        // (y, line, straddles)
+        let mut headers: Vec<(f32, &Vec<usize>, bool)> = Vec::new();
+        // [left, right]: (top y, bottom y) of each side's column lines
+        let mut sides = [(f32::MIN, f32::MAX); 2];
+        for line in &lines {
+            let crosses = line.iter().any(|&i| {
+                let bbox = &all_spans[i].bbox;
+                bbox.left() < split_x && bbox.right() > split_x
+            });
+            let y = line_y(line);
+            if !crosses {
+                for side in 0..2 {
+                    // A lone superscript or marker split off a header line is not column evidence.
+                    let ink: f32 = line
+                        .iter()
+                        .filter(|&&i| (all_spans[i].bbox.left() >= split_x) == (side == 1))
+                        .map(|&i| all_spans[i].bbox.width.max(0.0))
+                        .sum();
+                    if ink >= MIN_COLUMN_LINE_INK_PTS {
+                        sides[side].0 = sides[side].0.max(y);
+                        sides[side].1 = sides[side].1.min(y);
+                    }
+                }
+                continue;
+            }
+            let (left_ink, right_ink) = line.iter().fold((0.0f32, 0.0f32), |(left, right), &i| {
+                let bbox = &all_spans[i].bbox;
+                (
+                    left + (bbox.right().min(split_x) - bbox.left()).max(0.0),
+                    right + (bbox.right() - bbox.left().max(split_x)).max(0.0),
+                )
+            });
+            let straddles = left_ink >= MIN_STRADDLING_INK_PTS && right_ink >= MIN_STRADDLING_INK_PTS;
+            headers.push((y, line, straddles));
+        }
+        let mut bands = StraddleBands::default();
+        if sides[0].0 == f32::MIN || sides[1].0 == f32::MIN {
+            bands.sandwiched = headers.iter().filter(|h| h.2).count();
+            return bands;
+        }
+        let column_top = sides[0].0.min(sides[1].0);
+        let column_bottom = sides[0].1.min(sides[1].1);
+        for (y, line, straddles) in headers {
+            if y > column_top {
+                bands.top.extend(line.iter().copied());
+            } else if y < column_bottom {
+                bands.bottom.extend(line.iter().copied());
+            } else if straddles {
+                bands.sandwiched += 1;
+            }
+        }
+        // Read the top band top-down, as the row sort would.
+        bands.top.sort_by(|&a, &b| {
+            all_spans[b]
+                .bbox
+                .y
+                .total_cmp(&all_spans[a].bbox.y)
+                .then_with(|| all_spans[a].bbox.left().total_cmp(&all_spans[b].bbox.left()))
+        });
+        bands
     }
 
     fn is_single_column_region(&self, all_spans: &[TextSpan], indices: &[usize]) -> bool {
@@ -2146,7 +2232,15 @@ impl XYCutStrategy {
         // side holding most of its ink scatters one paragraph over both columns. Refuse the
         // cut so the row split peels them off as bands first. The margin note that widens the
         // region is why `peel_full_width_line_bands` never saw them as full-width. ~keep
-        if self.straddling_line_count(all_spans, indices, split_x) >= MIN_PEELED_FULL_WIDTH_LINES {
+        //
+        // knowdb patch: only straddling lines that sit BETWEEN column lines refuse the cut. A
+        // centred title / author / affiliation block above both columns (or a footer below
+        // them) also straddles the gutter, but no row split peels it when it is narrower than
+        // a full-width line and set close to the body, so refusing the cut there read the whole
+        // two-column page row by row, interleaving the columns. Such an edge band keeps the
+        // cut and reads first (top) or last (bottom).
+        let edges = self.straddling_edge_bands(all_spans, indices, split_x);
+        if edges.sandwiched >= MIN_PEELED_FULL_WIDTH_LINES {
             return None;
         }
 
@@ -2160,6 +2254,20 @@ impl XYCutStrategy {
         // side partitions exactly as `left edge < split_x` already did (unaffected), and
         // only a straddling line's assignment changes. ~keep
         let (left, right) = self.partition_lines_at(all_spans, indices, split_x);
+        // knowdb patch: an edge band of straddling lines reads before (top) or after (bottom)
+        // both columns, whichever side its ink majority chose.
+        let (left, right) = if edges.top.is_empty() && edges.bottom.is_empty() {
+            (left, right)
+        } else {
+            let top: std::collections::HashSet<usize> = edges.top.iter().copied().collect();
+            let bottom: std::collections::HashSet<usize> = edges.bottom.iter().copied().collect();
+            let mut new_left: Vec<usize> = edges.top.clone();
+            new_left.extend(left.iter().copied().filter(|i| !top.contains(i) && !bottom.contains(i)));
+            let mut new_right: Vec<usize> =
+                right.iter().copied().filter(|i| !top.contains(i) && !bottom.contains(i)).collect();
+            new_right.extend(edges.bottom.iter().copied());
+            (new_left, new_right)
+        };
 
         if left.is_empty() || right.is_empty() {
             return None;
